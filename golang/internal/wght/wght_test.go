@@ -2,6 +2,7 @@ package wght
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -274,6 +275,183 @@ func TestApplyToDirSyncMode0(t *testing.T) {
 	}
 }
 
+func TestWriteFileAtomicReplacement(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "fonts.xml")
+	if pattern := atomicTempPattern(target); !strings.Contains(pattern, ".fontmm-tmp-") || strings.HasSuffix(pattern, ".xml") {
+		t.Fatalf("临时文件模板不符合约定: %q", pattern)
+	}
+	oldContent := strings.Repeat("old-content-", 256)
+	if err := os.WriteFile(target, []byte(oldContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldFile, err := os.Open(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldFile.Close()
+
+	newContent := "new"
+	if err := writeFileAtomic(target, []byte(newContent)); err != nil {
+		t.Fatalf("writeFileAtomic: %v", err)
+	}
+
+	gotOld, err := io.ReadAll(oldFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotOld) != oldContent {
+		t.Errorf("旧句柄内容被改变: got %q, want %q", gotOld, oldContent)
+	}
+	gotNew, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotNew) != newContent {
+		t.Errorf("新路径内容 = %q, want %q", gotNew, newContent)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Errorf("目标权限 = %o, want 644", info.Mode().Perm())
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "fonts.xml" {
+		t.Errorf("目录中存在临时文件残留: %v", entries)
+	}
+}
+
+func TestWriteFileAtomicRenameFailureKeepsTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "fonts.xml")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(target, "keep")
+	if err := os.WriteFile(sentinel, []byte("unchanged"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writeFileAtomic(target, []byte("new")); err == nil {
+		t.Fatal("目标为目录时 writeFileAtomic 应失败")
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.IsDir() {
+		t.Fatal("失败后原目标目录被替换")
+	}
+	got, err := os.ReadFile(sentinel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "unchanged" {
+		t.Errorf("失败后原目标内容被改变: %q", got)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "fonts.xml" {
+		t.Errorf("失败后存在临时文件残留: %v", entries)
+	}
+}
+
+func TestApplyToDirAtomicWrites(t *testing.T) {
+	dir := t.TempDir()
+	oldXML := "<?xml version=\"1.0\"?>\n<familyset>\n" +
+		"    <family name=\"sans-serif\">\n" +
+		"        <!-- " + strings.Repeat("padding-", 1024) + " -->\n" +
+		"        <font weight=\"100\" style=\"normal\">SysFont-Regular.ttf</font>\n" +
+		"    </family>\n" +
+		"</familyset>\n"
+	targets := append([]string{SourceXMLRel}, DerivedXMLRel...)
+	oldFiles := make(map[string]*os.File, len(targets))
+	wantPaths := make(map[string]bool, len(targets))
+	for _, rel := range targets {
+		p := filepath.Join(dir, rel)
+		wantPaths[filepath.Clean(p)] = true
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(oldXML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldFiles[rel] = f
+		t.Cleanup(func() { _ = f.Close() })
+	}
+
+	changed, err := ApplyToDir(dir, 2, 150, 700, nil, true)
+	if err != nil {
+		t.Fatalf("ApplyToDir: %v", err)
+	}
+	if changed != len(targets) {
+		t.Fatalf("changed = %d, want %d", changed, len(targets))
+	}
+	newSource, err := os.ReadFile(filepath.Join(dir, SourceXMLRel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(newSource) >= len(oldXML) {
+		t.Fatalf("测试前提失败: 新内容长度 %d 应短于旧内容 %d", len(newSource), len(oldXML))
+	}
+	for _, rel := range targets {
+		gotOld, err := io.ReadAll(oldFiles[rel])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotOld) != oldXML {
+			t.Errorf("%s 旧句柄未保留旧内容", rel)
+		}
+		p := filepath.Join(dir, rel)
+		gotNew, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotNew) != string(newSource) {
+			t.Errorf("%s 新内容与 fonts.xml 不一致", rel)
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o644 {
+			t.Errorf("%s 权限 = %o, want 644", rel, info.Mode().Perm())
+		}
+	}
+
+	var gotPaths []string
+	if err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			gotPaths = append(gotPaths, filepath.Clean(path))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotPaths) != len(wantPaths) {
+		t.Errorf("存在临时文件残留: got %v, want %v", gotPaths, wantPaths)
+	}
+	for _, p := range gotPaths {
+		if !wantPaths[p] {
+			t.Errorf("存在意外文件残留: %s", p)
+		}
+	}
+}
+
 func TestNearestWeight(t *testing.T) {
 	avail := []int{300, 400, 500, 700}
 	cases := map[int]int{
@@ -407,5 +585,115 @@ func TestSerifFallbackAxis(t *testing.T) {
 	serif = out[strings.Index(out, "fallbackFor=\"serif\""):]
 	if !strings.Contains(serif[:strings.Index(serif, "</font>")], `stylevalue="500"`) {
 		t.Errorf("mode=1 min=500 serif 轴应钳制到 500:\n%s", out)
+	}
+}
+
+// 日语/韩语专用家族位于系统原家族之前; 覆写只改专用家族, 不改共享 TTC 的系统家族.
+func TestApplyWghtModeJapaneseAndKorean(t *testing.T) {
+	xml := "<familyset>\n" +
+		"    <family lang=\"ja\">\n        <font weight=\"400\" style=\"normal\">FontMM-Ja-Regular.ttf</font>\n    </family>\n" +
+		"    <family lang=\"ja\">\n        <font weight=\"400\" style=\"normal\">NotoSansCJK-Regular.ttc</font>\n    </family>\n" +
+		"    <family lang=\"ko\">\n        <font weight=\"400\" style=\"normal\">FontMM-Ko-Regular.ttf</font>\n    </family>\n" +
+		"    <family lang=\"ko\">\n        <font weight=\"400\" style=\"normal\">NotoSansCJK-Regular.ttc</font>\n    </family>\n" +
+		"</familyset>\n"
+
+	out := ApplyWghtMode(xml, 2, 150, 700, nil)
+	if strings.Contains(out, `postScriptName=""`) {
+		t.Errorf("无 postScriptName 的家族不应生成空属性:\n%s", out)
+	}
+	if strings.Count(out, `>FontMM-Ja-Regular.ttf`) == 0 || strings.Count(out, `>FontMM-Ko-Regular.ttf`) == 0 {
+		t.Errorf("日语/韩语专用家族未被覆写:\n%s", out)
+	}
+	if strings.Count(out, `stylevalue="233"`) != 2 {
+		t.Errorf("日语/韩语家族各应有 1 处平均分配轴值 233, 实际 %d:\n%s", strings.Count(out, `stylevalue="233"`), out)
+	}
+	if strings.Count(out, `fallbackFor="serif"`) != 2 {
+		t.Errorf("日语/韩语家族各应保留 serif fallback, 实际 %d:\n%s", strings.Count(out, `fallbackFor="serif"`), out)
+	}
+	if strings.Count(out, ">NotoSansCJK-Regular.ttc</font>") != 2 {
+		t.Errorf("系统原日语/韩语家族应保持不变:\n%s", out)
+	}
+}
+
+// 旧模板没有专用日/韩家族时, 字重覆写不能误改引用共享 TTC 的系统家族.
+func TestApplyWghtModeIgnoresSystemJapaneseWithoutUserFamily(t *testing.T) {
+	xml := "<familyset>\n" +
+		"    <family lang=\"ja\">\n        <font weight=\"400\" style=\"normal\">NotoSansCJK-Regular.ttc</font>\n    </family>\n" +
+		"    <family lang=\"ko\">\n        <font weight=\"400\" style=\"normal\">NotoSansCJK-Regular.ttc</font>\n    </family>\n" +
+		"</familyset>\n"
+	if out := ApplyWghtMode(xml, 2, 150, 700, nil); out != xml {
+		t.Errorf("缺少 FontMM 专用家族时不应改系统日韩字体:\n%s", out)
+	}
+}
+
+// 日语/韩语多字重只映射到各自的 FontMM 文件, 400 复用 Regular.
+func TestApplyMultiJapaneseAndKorean(t *testing.T) {
+	userFamily := func(lang, file string) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, "    <family lang=%q>\n", lang)
+		for _, w := range Weights {
+			fmt.Fprintf(&b, "        <font weight=\"%d\" style=\"normal\">%s</font>\n", w, file)
+		}
+		b.WriteString("    </family>\n")
+		return b.String()
+	}
+	xml := "<familyset>\n" +
+		userFamily("ja", "FontMM-Ja-Regular.ttf") +
+		"    <family lang=\"ja\">\n        <font weight=\"400\" style=\"normal\">NotoSansCJK-Regular.ttc</font>\n    </family>\n" +
+		userFamily("ko", "FontMM-Ko-Regular.ttf") +
+		"    <family lang=\"ko\">\n        <font weight=\"400\" style=\"normal\">NotoSansCJK-Regular.ttc</font>\n    </family>\n" +
+		"</familyset>\n"
+	multi := map[string]*MultiSlotConfig{
+		"ja": {SourceSlot: "ja", Available: []int{400, 700}},
+		"ko": {SourceSlot: "ko", Available: []int{400, 800}},
+	}
+	out := ApplyWghtAndMulti(xml, 0, 100, 900, nil, multi)
+	for _, want := range []string{
+		">FontMM-Ja-Regular.ttf</font>",
+		">FontMM-Ja-700.ttf</font>",
+		">FontMM-Ko-Regular.ttf</font>",
+		">FontMM-Ko-800.ttf</font>",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("多字重映射缺失 %s:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "FontMM-Ja-800.ttf") || strings.Contains(out, "FontMM-Ko-700.ttf") {
+		t.Errorf("未选择的字重不应生成文件:\n%s", out)
+	}
+	if strings.Count(out, ">NotoSansCJK-Regular.ttc</font>") != 2 {
+		t.Errorf("系统原日语/韩语家族应保持不变:\n%s", out)
+	}
+}
+
+// 日语/韩语槽位多字重独立解析, 无字重时保持系统字体而不是回退中文.
+func TestResolveMultiConfigsLanguageSlots(t *testing.T) {
+	dir := t.TempDir()
+	mkfile := func(rel string) {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkfile("FONTS/multi/hans/400.ttf")
+	mkfile("FONTS/multi/ja/700.ttf")
+	mkfile("FONTS/slot-modes.txt") // 下面覆盖成真实内容
+	if err := os.WriteFile(filepath.Join(dir, "FONTS/slot-modes.txt"),
+		[]byte("hans=multi\nhant=single\nen=single\nja=multi\nko=multi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := ResolveMultiConfigs(dir)
+	if ja := got["ja"]; ja == nil || ja.SourceSlot != "ja" || len(ja.Available) != 1 || ja.Available[0] != 700 {
+		t.Fatalf("ja 多字重配置异常: %#v", ja)
+	}
+	if _, ok := got["ko"]; ok {
+		t.Errorf("ko 无多字重字体时不应回退中文: %#v", got["ko"])
+	}
+	if got["hant"] == nil || got["hant"].SourceSlot != "hans" {
+		t.Errorf("繁体未设置时仍应回退简体: %#v", got["hant"])
 	}
 }

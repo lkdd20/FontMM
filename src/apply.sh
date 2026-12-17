@@ -2,7 +2,7 @@
 # shellcheck shell=ash
 # FontMM apply.sh — 应用字体: 把 FONTS/ 里的字体安装到 system/fonts 并同步 fonts.xml
 # 用法: apply.sh [模块目录]   默认 /data/adb/modules/FontMM
-# 回退逻辑: hant/en 当前模式未配置时回退到 hans; mono/emoji 缺失时恢复系统原字体
+# 回退逻辑: hant/en 当前模式未配置时回退到 hans; ja/ko 未配置时保持系统字体; mono/emoji 缺失时恢复系统原字体
 MODDIR="${1:-/data/adb/modules/FontMM}"
 FONTS_DIR="$MODDIR/FONTS"
 SYS_FONT_DIR="$MODDIR/system/fonts"
@@ -17,6 +17,8 @@ hant_fonts='SysSans-Hant-Regular.ttf
 SysFont-Hant-Regular.ttf'
 en_fonts='SysSans-En-Regular.ttf
 SysFont-Regular.ttf'
+ja_fonts='FontMM-Ja-Regular.ttf'
+ko_fonts='FontMM-Ko-Regular.ttf'
 
 # 多字重扩展文件 (按需生成, 400 复用上方 Regular 占位; 清单与 native/src/fontmm.cpp 保持一致)
 hans_multi_fonts='FontMM-Hans-100.ttf
@@ -43,19 +45,75 @@ FontMM-En-600.ttf
 FontMM-En-700.ttf
 FontMM-En-800.ttf
 FontMM-En-900.ttf'
+ja_multi_fonts='FontMM-Ja-100.ttf
+FontMM-Ja-200.ttf
+FontMM-Ja-300.ttf
+FontMM-Ja-500.ttf
+FontMM-Ja-600.ttf
+FontMM-Ja-700.ttf
+FontMM-Ja-800.ttf
+FontMM-Ja-900.ttf'
+ko_multi_fonts='FontMM-Ko-100.ttf
+FontMM-Ko-200.ttf
+FontMM-Ko-300.ttf
+FontMM-Ko-500.ttf
+FontMM-Ko-600.ttf
+FontMM-Ko-700.ttf
+FontMM-Ko-800.ttf
+FontMM-Ko-900.ttf'
 
 ALL_WEIGHTS="100 200 300 400 500 600 700 800 900"
 
 mkdir -p "$SYS_FONT_DIR"
 
+# 当前正在发布的临时文件; 脚本退出时由 trap 清理。
+ATOMIC_INSTALL_TMP=""
+cleanup_atomic_install_tmp() {
+    if [ -n "$ATOMIC_INSTALL_TMP" ]; then
+        rm -f "$ATOMIC_INSTALL_TMP"
+        ATOMIC_INSTALL_TMP=""
+    fi
+}
+trap cleanup_atomic_install_tmp 0
+trap 'cleanup_atomic_install_tmp; exit 1' HUP INT TERM
+
+# 原子安装字体: 先把完整内容写入目标目录内的临时文件, 设置好权限后再 rename。
+# 不原地覆盖目标, 避免 NoMount 等共享 page cache/mmap 的 VFS 因 O_TRUNC 触发 SIGBUS
+# (issue #27)。目标路径必须位于真实的模块目录, 不能传 /system 下的虚拟路径。
+atomic_install() {
+    local src="$1" name="$2"
+    local dest="$SYS_FONT_DIR/$name"
+    local tmp="$SYS_FONT_DIR/.$name.fontmm-tmp.$$"
+
+    if [ -d "$dest" ]; then
+        echo "[✗] 替换 $name 失败: 目标路径是目录"
+        return 1
+    fi
+    rm -f "$tmp"
+    ATOMIC_INSTALL_TMP="$tmp"
+    if ! cp -f "$src" "$tmp"; then
+        echo "[✗] 复制 $name 失败"
+        cleanup_atomic_install_tmp
+        return 1
+    fi
+    if ! chmod 0644 "$tmp"; then
+        echo "[✗] 设置 $name 权限失败"
+        cleanup_atomic_install_tmp
+        return 1
+    fi
+    if ! mv -f "$tmp" "$dest"; then
+        echo "[✗] 替换 $name 失败"
+        cleanup_atomic_install_tmp
+        return 1
+    fi
+    ATOMIC_INSTALL_TMP=""
+}
+
 install_from() {
     local src="$1" list="$2" line=""
     while IFS= read -r line; do
         [ -z "$line" ] && continue
-        cp -f "$src" "$SYS_FONT_DIR/$line" || {
-            echo "[✗] 复制 $line 失败"
-            exit 1
-        }
+        atomic_install "$src" "$line" || exit 1
         echo "[*] 安装: $line"
     done <<EOF
 $list
@@ -190,6 +248,20 @@ prepare_english_font() {
     return 0
 }
 
+# 英文槽位未配置时回退到中文，但主 `sans-serif` / `sys-sans-en` 家族会优先命中首个
+# 覆盖字形的字体；若把完整中文字体直接装入，会连日语假名/汉字也一起截走。
+# 因此回退字体同样先裁成纯拉丁子集，让 ja/ko 等后续语言家族有机会参与匹配。
+install_english_fallback() {
+    local src="$1"
+    rm -f "$EN_SUBSET"
+    if prepare_english_font "$src" "$EN_SUBSET"; then
+        install_from "$EN_SUBSET" "$en_fonts"
+    else
+        rm -f "$EN_SUBSET"
+        install_from "$src" "$en_fonts"
+    fi
+}
+
 # 取多字重槽位某一档的实际源文件 (英文优先取 .subset-<w>.ttf)
 multi_weight_src() {
     local slot="$1" w="$2" is_en="$3"
@@ -224,10 +296,7 @@ install_multi_slot() {
     for w in $avail; do
         [ "$w" -eq 400 ] && continue
         src="$(multi_weight_src "$slot" "$w" "$is_en")"
-        cp -f "$src" "$SYS_FONT_DIR/FontMM-${cap}-${w}.ttf" || {
-            echo "[✗] 复制 FontMM-${cap}-${w}.ttf 失败"
-            exit 1
-        }
+        atomic_install "$src" "FontMM-${cap}-${w}.ttf" || exit 1
         echo "[*] 安装: FontMM-${cap}-${w}.ttf"
     done
 }
@@ -235,6 +304,8 @@ install_multi_slot() {
 HANS_MODE="$(get_slot_mode hans)"
 HANT_MODE="$(get_slot_mode hant)"
 EN_MODE="$(get_slot_mode en)"
+JA_MODE="$(get_slot_mode ja)"
+KO_MODE="$(get_slot_mode ko)"
 
 HANS_AVAIL=""
 HANS_EFF_MODE="single"
@@ -310,9 +381,9 @@ if [ "$EN_MODE" = "multi" ]; then
         rm -f "$EN_SUBSET" "$FONTS_DIR/multi/en"/.subset-*.ttf
         if [ "$HANS_EFF_MODE" = "multi" ]; then
             HANS_REG_W="$(nearest_weight "$HANS_AVAIL" 400)"
-            install_from "$FONTS_DIR/multi/hans/$HANS_REG_W.ttf" "$en_fonts"
+            install_english_fallback "$FONTS_DIR/multi/hans/$HANS_REG_W.ttf"
         else
-            install_from "$FONTS_DIR/hans.ttf" "$en_fonts"
+            install_english_fallback "$FONTS_DIR/hans.ttf"
         fi
     fi
 elif [ -f "$FONTS_DIR/en.ttf" ]; then
@@ -331,10 +402,54 @@ else
     rm -f "$EN_SUBSET" "$FONTS_DIR/multi/en"/.subset-*.ttf
     if [ "$HANS_EFF_MODE" = "multi" ]; then
         HANS_REG_W="$(nearest_weight "$HANS_AVAIL" 400)"
-        install_from "$FONTS_DIR/multi/hans/$HANS_REG_W.ttf" "$en_fonts"
+        install_english_fallback "$FONTS_DIR/multi/hans/$HANS_REG_W.ttf"
     else
-        install_from "$FONTS_DIR/hans.ttf" "$en_fonts"
+        install_english_fallback "$FONTS_DIR/hans.ttf"
     fi
+fi
+
+echo "[*] 处理日语字体..."
+JA_AVAIL=""
+JA_EFF_MODE="single"
+if [ "$JA_MODE" = "multi" ]; then
+    JA_AVAIL="$(list_multi_weights ja)"
+    if [ -n "$JA_AVAIL" ]; then
+        JA_EFF_MODE="multi"
+        install_multi_slot ja Ja "$JA_AVAIL" "$ja_fonts" "$ja_multi_fonts" 0
+    else
+        echo "[-] 多字重日语未选字重, 保持系统日语字体"
+        clear_files "$ja_multi_fonts"
+        clear_files "$ja_fonts"
+    fi
+elif [ -f "$FONTS_DIR/ja.ttf" ]; then
+    clear_files "$ja_multi_fonts"
+    install_from "$FONTS_DIR/ja.ttf" "$ja_fonts"
+else
+    echo "[-] 未设置日语, 保持系统日语字体"
+    clear_files "$ja_multi_fonts"
+    clear_files "$ja_fonts"
+fi
+
+echo "[*] 处理韩语字体..."
+KO_AVAIL=""
+KO_EFF_MODE="single"
+if [ "$KO_MODE" = "multi" ]; then
+    KO_AVAIL="$(list_multi_weights ko)"
+    if [ -n "$KO_AVAIL" ]; then
+        KO_EFF_MODE="multi"
+        install_multi_slot ko Ko "$KO_AVAIL" "$ko_fonts" "$ko_multi_fonts" 0
+    else
+        echo "[-] 多字重韩语未选字重, 保持系统韩语字体"
+        clear_files "$ko_multi_fonts"
+        clear_files "$ko_fonts"
+    fi
+elif [ -f "$FONTS_DIR/ko.ttf" ]; then
+    clear_files "$ko_multi_fonts"
+    install_from "$FONTS_DIR/ko.ttf" "$ko_fonts"
+else
+    echo "[-] 未设置韩语, 保持系统韩语字体"
+    clear_files "$ko_multi_fonts"
+    clear_files "$ko_fonts"
 fi
 
 echo "[*] 处理等宽字体..."
@@ -358,7 +473,7 @@ if [ -f "$FONTS_DIR/emoji.ttf" ]; then
 else
     echo "[-] 未设置 Emoji 字体, 恢复默认"
     if [ -f "$MODDIR/backup/NotoColorEmoji.ttf" ]; then
-        cp -f "$MODDIR/backup/NotoColorEmoji.ttf" "$SYS_FONT_DIR/NotoColorEmoji.ttf"
+        atomic_install "$MODDIR/backup/NotoColorEmoji.ttf" "NotoColorEmoji.ttf" || exit 1
     fi
 fi
 
@@ -391,6 +506,14 @@ if [ "$WGHT_MODE" -ne 0 ] && [ -f "$MODDIR/tools/wght-range.sh" ]; then
     if [ "$EN_EFF_MODE" = "single" ] && [ "$EN_OWN_SINGLE" -eq 1 ]; then
         single_candidates="${single_candidates:+$single_candidates
 }$EN_SRC"
+    fi
+    if [ "$JA_MODE" = "single" ] && [ -f "$FONTS_DIR/ja.ttf" ]; then
+        single_candidates="${single_candidates:+$single_candidates
+}$FONTS_DIR/ja.ttf"
+    fi
+    if [ "$KO_MODE" = "single" ] && [ -f "$FONTS_DIR/ko.ttf" ]; then
+        single_candidates="${single_candidates:+$single_candidates
+}$FONTS_DIR/ko.ttf"
     fi
     while IFS= read -r cand; do
         [ -z "$cand" ] && continue
@@ -426,13 +549,12 @@ if [ -f "$WGHT_BIN" ]; then
     else
         echo "[✗] 字体配置 XML 同步失败:"
         cat "$FONTS_DIR/wght-apply.log" 2>/dev/null || true
-        if [ "$HANS_EFF_MODE" = "multi" ] || [ "$HANT_EFF_MODE" = "multi" ] || [ "$EN_EFF_MODE" = "multi" ]; then
-            exit 1
-        fi
+        exit 1
     fi
 else
     echo "[!] 未找到 fontmm-wght, 跳过字体配置同步"
-    if [ "$HANS_EFF_MODE" = "multi" ] || [ "$HANT_EFF_MODE" = "multi" ] || [ "$EN_EFF_MODE" = "multi" ]; then
+    if [ "$HANS_EFF_MODE" = "multi" ] || [ "$HANT_EFF_MODE" = "multi" ] || [ "$EN_EFF_MODE" = "multi" ] ||
+        [ "$JA_EFF_MODE" = "multi" ] || [ "$KO_EFF_MODE" = "multi" ]; then
         echo "[✗] 多字重模式依赖 fontmm-wght 更新字体配置, 请重新刷入完整模块"
         exit 1
     fi
